@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FH2BetterBlinkers VERSION 0.1.4 LANGUAGES CXX RC)
+project(FH2BetterBlinkers VERSION 0.1.5 LANGUAGES CXX RC)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "BetterBlinkers requires Windows x64")
 endif()

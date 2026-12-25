@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-The current test build is **0.1.4**. Commit `f885ac9` is the 0.1.3 runtime baseline. Azimuth logs confirmed that the DLL registered, enabled all four hooks and attached a projection. Full in-game coverage across vehicles is still open. The 2004 Civic Type-R is the known working side-repeater reference from the 0.1.2 gameplay test.
+The current test build is **0.1.5**. Commit `f885ac9` is the 0.1.3 runtime baseline. Azimuth logs confirmed that the DLL registered, enabled all four hooks and attached a projection. Full in-game coverage across vehicles is still open. The 2004 Civic Type-R is the known working side-repeater reference from the 0.1.2 gameplay test.
 
 BetterBlinkers adds short-range surface light from active indicators, hazards and reverse lamps. The renderer path covers the local car and vehicles rendered as remote players, Drivatars and traffic. Their lamp state must reach the local renderer. Indicator cones are angled outward and down to bring the pools closer to the bumpers. Side cones are shorter and dimmer. Reverse cones point down behind the car. Stock lamp appearance, pulse timing, and existing beam records are preserved.
 
@@ -23,7 +23,7 @@ The hooks and address checks live in `src/mod.cpp`. Addresses below are relative
 
 Native side emitters use their own positions. For mesh-only fender and mirror markers, `src/repeater_locations.inc` stores 82 pairs of front indicator coordinates and marker centres, in integer millimetres in car space. The lookup is keyed by the exact quantized front-emitter coordinates and therefore requires a supported front emitter. The side projection follows that front emitter's pulse and interpolated transform. Stock mesh-only markers with no lookup match need verified geometry and a pulse source.
 
-## Open compatibility cases
+## Mesh-only compatibility cases
 
 | Stock vehicle archive | Observed in 0.1.3 | Verified in the local stock `Lights.bin` |
 | --- | --- | --- |
@@ -36,6 +36,12 @@ Native side emitters use their own positions. For mesh-only fender and mirror ma
 The Delta's bumper and fender marker assets contain distinct left and right bulb meshes using `gls_lightBulb_L` and `gls_lightBulb_R`. These can flash on screen without an entry in `Lights.bin`. The user confirmed both front and side bulbs flash when the signal is activated. The bumper and fender positions come from the corresponding stock mesh bounds.
 
 0.1.4 uses each Delta rear indicator as the parent for a front bumper beam and a shorter fender repeater beam on the same side. All three use that rear indicator's native pulse. The supplemental origins use the verified mesh coordinates, offset from the native rear locator and transformed with the current rendered pose. The two supplemental beams turn off on the native off path and are released with their parent handle. The material shader input itself has not been traced. Visual synchronization and alignment for 0.1.4 remain to be checked in game.
+
+### Cars without native turn-signal emitters in 0.1.5
+
+The shared mesh projection path reads the left and right indicator amounts directly from each rendered presentation, including on cars with no indicator instances. A reverse locator identifies the geometry record and ties the supplemental lights to a native lifetime. Its reverse-light intensity is independent of the indicator pulse. The mod creates its own front, side and rear projectors in the common light-update hook. The projectors use the current presentation rotation and translation, are dark when their side amount is zero, and are released with their anchor. Cockpit audio uses the same pulse for the local car.
+
+`mesh_indicator_layouts` supplies measured layout positions for BMW Z4 and Tesla Model S. The side positions come from the marker meshes. Front and rear origins are estimates from the stock lamp assemblies, and mesh-only projections use an amber fallback because there is no native indicator glow preset to sample. Check colour, alignment and timing in game. Additional models with mesh-only signals can use the same path by supplying geometry records.
 
 ### Remaining investigation
 

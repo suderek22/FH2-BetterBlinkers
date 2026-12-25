@@ -209,6 +209,27 @@ const RepeaterLocation* find_repeater(const Position& position) {
     return entry != std::end(repeater_locations) && entry->front == front ? entry : nullptr;
 }
 
+// Keep geometry separate from the renderer. The reverse locator is a
+// lifetime anchor and is never used as the source of the indicator pulse.
+struct MeshIndicatorLayout {
+    Millimetres anchor;
+    std::array<Position, 3> centres; // front, side, rear; positive X mirrored for the left side
+};
+
+constexpr MeshIndicatorLayout mesh_indicator_layouts[] = {
+    {{593, 562, -1920}, {{{0.767f, 0.477f, 1.655f}, {0.857f, 0.543f, 0.778f}, {0.742f, 0.600f, -1.729f}}}}, // Z4
+    {{517, 752, -2385}, {{{0.658f, 0.549f, 2.001f}, {0.925f, 0.620f, 1.019f}, {0.785f, 0.756f, -2.162f}}}}, // Model S
+};
+
+const MeshIndicatorLayout* mesh_layout(const Position& anchor) {
+    for (const auto& layout : mesh_indicator_layouts) {
+        if (std::abs(std::abs(anchor[0]) - layout.anchor[0] * 0.001f) < 0.001f &&
+            std::abs(anchor[1] - layout.anchor[1] * 0.001f) < 0.001f &&
+            std::abs(anchor[2] - layout.anchor[2] * 0.001f) < 0.001f) return &layout;
+    }
+    return nullptr;
+}
+
 struct Projection {
     unsigned beam = missing;
     unsigned preset = missing;
@@ -224,6 +245,7 @@ struct OwnedBeam {
     bool main_is_repeater;
 };
 std::map<std::pair<Address, unsigned>, OwnedBeam> owned_beams;
+std::map<std::pair<Address, unsigned>, std::array<Projection, 3>> mesh_beams;
 std::mutex beam_mutex;
 
 Projection create_projection(Address beams, std::array<std::uint8_t, 0xC0> preset,
@@ -386,6 +408,52 @@ Rotation aim_along(const Position& direction) {
     return {-direction[1] / (2 * w * length), direction[0] / (2 * w * length), 0.0f, w};
 }
 
+void update_mesh_indicators(FH2Context* ctx, Address manager, unsigned handle) {
+    const auto anchor = get<Position>(ctx->rdi + 0x10);
+    const auto* layout = mesh_layout(anchor);
+    if (!layout || handle == missing) return;
+    const bool left = anchor[0] < 0.0f;
+    const unsigned side = left ? 1 : 2;
+    const float outward = left ? -1.0f : 1.0f;
+    const auto native = get<float>(ctx->r14 + 0x1B70 + (left ? 21 : 20) * 4);
+    const auto intensity = std::isfinite(native) ? std::clamp(native, 0.0f, 1.0f) : 0.0f;
+    const auto beams = get<Address>(manager + 8);
+    const auto key = std::make_pair(manager, handle);
+    auto entry = mesh_beams.find(key);
+    if (entry == mesh_beams.end()) {
+        if (intensity <= 0.0f) return;
+        entry = mesh_beams.try_emplace(key).first;
+        api->log(mod, "Detected an active material indicator at a mesh-only lamp layout.");
+    }
+    if (intensity > 0.1f && (signal_mask.load() & side) && ctx->r14 == player_renderer()) {
+        lamp_lit = GetTickCount64();
+    }
+    Rotation car{};
+    Position origin{};
+    std::copy_n(ctx->xmm[12].f, car.size(), car.begin());
+    std::copy_n(ctx->xmm[13].f, origin.size(), origin.begin());
+    for (std::size_t i = 0; i < entry->second.size(); ++i) {
+        auto& projection = entry->second[i];
+        if (projection.beam == missing && intensity > 0.0f) {
+            std::array<std::uint8_t, 0xC0> preset{};
+            const auto pattern = template_preset(ctx->rsi, manager, beams);
+            if (!pattern || !read(pattern, preset)) continue;
+            projection = create_projection(beams, preset, {1.0f, 0.33f, 0.025f}, i == 1);
+        }
+        const auto lamp = record(beams, projection.beam, 0x40);
+        if (!lamp || get<unsigned>(lamp + 0x30) != projection.preset) continue;
+        write(lamp + 0x10, intensity);
+        if (intensity <= 0.0f) continue;
+        auto local = layout->centres[i];
+        local[0] *= outward;
+        auto world = rotate(car, local);
+        for (std::size_t axis = 0; axis < world.size(); ++axis) world[axis] += origin[axis];
+        const auto direction = rotate(car, {outward * 0.47f, -0.42f, i == 2 ? -1.0f : 1.0f});
+        write(lamp + 0x14, world);
+        write(lamp + 0x20, i == 1 ? repeater_rotation(car, outward) : aim_along(direction));
+    }
+}
+
 void update_projections(FH2Context* ctx, void*) {
     const auto instance = ctx->rdi;
     const auto type = get<std::uint16_t>(instance + 4);
@@ -395,6 +463,7 @@ void update_projections(FH2Context* ctx, void*) {
     const auto handle = get<unsigned>(instance + 0x50);
     const auto manager = ctx->r12;
     const std::lock_guard<std::mutex> lock(beam_mutex);
+    if (reverse) update_mesh_indicators(ctx, manager, handle);
     const auto owned = owned_beams.find({manager, handle});
     if (owned == owned_beams.end()) return;
     const auto& entry = owned->second;
@@ -452,8 +521,13 @@ void destroy_light(Address manager, unsigned* handle) {
     const std::lock_guard<std::mutex> lock(beam_mutex);
     const auto entry = owned_beams.find({manager, value});
     reinterpret_cast<void (*)(Address, unsigned*)>(destroy_original)(manager, handle);
-    if (entry == owned_beams.end()) return;
     const auto beams = get<Address>(manager + 8);
+    const auto mesh = mesh_beams.find({manager, value});
+    if (mesh != mesh_beams.end()) {
+        for (const auto& projection : mesh->second) release_projection(beams, projection, false);
+        mesh_beams.erase(mesh);
+    }
+    if (entry == owned_beams.end()) return;
     release_projection(beams, entry->second.main, true);
     release_projection(beams, entry->second.repeater, false);
     release_projection(beams, entry->second.front, false);
