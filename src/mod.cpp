@@ -218,6 +218,8 @@ struct OwnedBeam {
     Projection main;
     Projection repeater;
     Position repeater_offset;
+    Projection front;
+    Position front_offset;
     float outward;
     bool main_is_repeater;
 };
@@ -297,11 +299,26 @@ void add_beam(Address asset, Address instance, Address manager, unsigned handle,
         return;
     }
     const float outward = std::copysign(1.0f, local[0]);
-    auto& entry = owned_beams.emplace(key, OwnedBeam{main, {}, {}, outward, side}).first->second;
+    auto& entry = owned_beams.emplace(key, OwnedBeam{main, {}, {}, {}, {}, outward, side}).first->second;
     if (const auto* location = !reverse && !side ? find_repeater(local) : nullptr) {
         entry.repeater = create_projection(beams, preset, colour, true);
         for (unsigned axis = 0; axis < 3; ++axis) {
             entry.repeater_offset[axis] = location->marker[axis] * 0.001f - local[axis];
+        }
+    }
+    // The Delta has a native rear flasher on each side and two mesh-only
+    // indicators. Match its rear locator and use its pulse for both meshes.
+    const bool delta_rear = (type == 20 || type == 21) &&
+        std::abs(std::abs(local[0]) - 0.674f) < 0.001f &&
+        std::abs(local[1] - 0.557f) < 0.001f && std::abs(local[2] + 1.745f) < 0.001f;
+    if (delta_rear) {
+        const Position front{outward * 0.682f, 0.300f, 1.921f};
+        const Position marker{outward * 0.775f, 0.591f, 0.896f};
+        entry.front = create_projection(beams, preset, colour, false);
+        entry.repeater = create_projection(beams, preset, colour, true);
+        for (unsigned axis = 0; axis < 3; ++axis) {
+            entry.front_offset[axis] = front[axis] - local[axis];
+            entry.repeater_offset[axis] = marker[axis] - local[axis];
         }
     }
     if (!logged_light.exchange(true)) api->log(mod, "Attached the first projected indicator beam.");
@@ -387,12 +404,16 @@ void update_projections(FH2Context* ctx, void*) {
     const auto repeater = record(beams, entry.repeater.beam, 0x40);
     const bool has_repeater = repeater && get<unsigned>(repeater + 0x30) == entry.repeater.preset;
 
+    const auto front = record(beams, entry.front.beam, 0x40);
+    const bool has_front = front && get<unsigned>(front + 0x30) == entry.front.preset;
+
     // The native intensity is zero on the off path even when position updates
     // are skipped. The shared housings also need the dedicated indicator pulse.
     const auto pulse = indicator_intensity(ctx, type, side, get<float>(lamp + 0x10));
     const auto intensity = std::isfinite(pulse) ? std::clamp(pulse, 0.0f, 1.0f) : 0.0f;
     write(lamp + 0x10, intensity);
     if (has_repeater) write(repeater + 0x10, intensity);
+    if (has_front) write(front + 0x10, intensity);
     if (intensity <= 0.0f) return;
 
     Rotation car{};
@@ -408,13 +429,21 @@ void update_projections(FH2Context* ctx, void*) {
         for (unsigned axis = 0; axis < 3; ++axis) direction[axis] += bias[axis];
         write(lamp + 0x20, aim_along(direction));
     }
-    if (!has_repeater) return;
+    if (!has_repeater && !has_front) return;
 
-    const auto delta = rotate(car, entry.repeater_offset);
-    auto position = get<Position>(lamp + 0x14);
-    for (unsigned axis = 0; axis < 3; ++axis) position[axis] += delta[axis];
-    write(repeater + 0x14, position);
-    write(repeater + 0x20, repeater_rotation(car, entry.outward));
+    const auto anchor = get<Position>(lamp + 0x14);
+    const auto place = [&](Address target, const Position& offset, const Rotation& rotation) {
+        const auto delta = rotate(car, offset);
+        auto position = anchor;
+        for (unsigned axis = 0; axis < 3; ++axis) position[axis] += delta[axis];
+        write(target + 0x14, position);
+        write(target + 0x20, rotation);
+    };
+    if (has_repeater) place(repeater, entry.repeater_offset, repeater_rotation(car, entry.outward));
+    if (has_front) {
+        const auto direction = rotate(car, {entry.outward * 0.47f, -0.42f, 1.0f});
+        place(front, entry.front_offset, aim_along(direction));
+    }
 }
 
 void destroy_light(Address manager, unsigned* handle) {
@@ -427,6 +456,7 @@ void destroy_light(Address manager, unsigned* handle) {
     const auto beams = get<Address>(manager + 8);
     release_projection(beams, entry->second.main, true);
     release_projection(beams, entry->second.repeater, false);
+    release_projection(beams, entry->second.front, false);
     owned_beams.erase(entry);
 }
 

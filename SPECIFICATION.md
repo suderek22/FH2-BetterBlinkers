@@ -1,8 +1,8 @@
-﻿# BetterBlinkers technical specification
+# BetterBlinkers technical specification
 
 ## Current baseline
 
-The installed test build is **0.1.3**. The runtime baseline on `initial-dev` is commit `f885ac9`. Azimuth logs confirmed that the DLL registered, enabled all four hooks and attached a projection. Full in-game coverage across vehicles is still open. The 2004 Civic Type-R is the known working side-repeater reference from the 0.1.2 gameplay test.
+The current test build is **0.1.4**. Commit `f885ac9` is the 0.1.3 runtime baseline. Azimuth logs confirmed that the DLL registered, enabled all four hooks and attached a projection. Full in-game coverage across vehicles is still open. The 2004 Civic Type-R is the known working side-repeater reference from the 0.1.2 gameplay test.
 
 BetterBlinkers adds short-range surface light from active indicators, hazards and reverse lamps. The renderer path covers the local car and vehicles rendered as remote players, Drivatars and traffic. Their lamp state must reach the local renderer. Indicator cones are angled outward and down to bring the pools closer to the bumpers. Side cones are shorter and dimmer. Reverse cones point down behind the car. Stock lamp appearance, pulse timing, and existing beam records are preserved.
 
@@ -31,11 +31,19 @@ Native side emitters use their own positions. For mesh-only fender and mirror ma
 | `TES_ModelS_14.zip` | No indicator beams | Zero recognized signal instances. The archive has a fender-side-marker mesh, but the current fallback requires a native front indicator anchor. The mesh name alone does not establish an active repeater. |
 | `LAN_Delta_92.zip` | Rear beams work. Front and side beams are missing. | Exactly two recognized signal instances, types 20 and 21, both in the rear lamp assemblies at approximately `z = -1.745 m`. Front bumper and fender marker meshes are present. No recognized front emitter is available to drive the front or side lookup. |
 
+### Delta mesh indicators in 0.1.4
+
+The Delta's bumper and fender marker assets contain distinct left and right bulb meshes using `gls_lightBulb_L` and `gls_lightBulb_R`. These can flash on screen without an entry in `Lights.bin`. The user confirmed both front and side bulbs flash when the signal is activated. The bumper and fender positions come from the corresponding stock mesh bounds.
+
+0.1.4 uses each Delta rear indicator as the parent for a front bumper beam and a shorter fender repeater beam on the same side. All three use that rear indicator's native pulse. The supplemental origins use the verified mesh coordinates, offset from the native rear locator and transformed with the current rendered pose. The two supplemental beams turn off on the native off path and are released with their parent handle. The material shader input itself has not been traced. Visual synchronization and alignment for 0.1.4 remain to be checked in game.
+
+### Remaining investigation
+
 The archive inspection explains the coverage gap in the current attachment path. The exact material or animation channel that makes each missing lamp flash in game still needs verification.
 
 1. Reproduce each case with left, right and hazards at night. Identify the stock meshes that actually flash, their positions, and positive and zero phases in the live vehicle presentation. Use the Civic as a control.
 2. Resolve a pulse per side from the vehicle presentation or the stock material animation. Check both AI and player-driven cars. The local Extra Options flags alone cannot drive traffic or remote vehicles.
-3. For proven mesh-only indicators, supply model-space origins and use the owning vehicle's interpolated transform. Allow front and side beams to use the verified per-side pulse even when there is no native front handle. The Delta's working rear lamp is a candidate pulse source after checking it against the front and side flashes.
+3. For proven mesh-only indicators, supply model-space origins and use the owning vehicle's interpolated transform. Allow front and side beams to use the verified per-side pulse even when there is no native front handle. The Delta implementation uses the verified rear lamp as its pulse source. Compare it with the front and side flashes in game.
 4. Tie supplemental records to a verified vehicle lifetime, including despawn and car changes. Check for duplicate native beams and confirm darkness on the off phase, cancellation and renderer culling. Keep any car-specific coordinates in data, with native locators taking precedence.
 
 ## Cockpit audio
