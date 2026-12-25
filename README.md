@@ -1,6 +1,6 @@
 ﻿# FH2 BetterBlinkers
 
-BetterBlinkers adds short beams of light to supported turn signals and hazard lights. You can also hear recorded indicator clicks from the driver's cockpit camera.
+BetterBlinkers adds short beams of light to supported turn signals, hazards and reverse lights, including on traffic, Drivatars and other players when their lamps are active in your game. You can also hear recorded indicator clicks from the driver's cockpit camera.
 
 ## Requirements
 
