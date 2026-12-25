@@ -23,9 +23,10 @@ constexpr auto destroy_site = 0x10E3680;
 constexpr auto allocate_preset = 0x10BE480;
 constexpr auto allocate_beam = 0x10C7F20;
 constexpr auto attach_preset = 0x10F1EB0;
+constexpr auto free_beam = 0x10E37A0;
 constexpr auto free_preset = 0x10E3F90;
 constexpr std::array<const char*, 7> profiles{
-    "AUTO", "Toyota relay", "Classic relay", "Nissan relay", "VW cabin", "Jeep cabin", "Kia cabin"
+    "AUTO", "Toyota relay", "Classic relay", "Nissan relay", "Peugeot relay", "Jeep cabin", "Kia cabin"
 };
 const FH2ModApi* api;
 FH2Mod* mod;
@@ -37,7 +38,7 @@ std::atomic<int> volume{55}, forced_profile{0}, automatic_profile{1};
 std::atomic<Address> player{0};
 std::atomic<ULONGLONG> player_seen{0}, lamp_lit{0};
 std::atomic<unsigned> signal_mask{0};
-std::atomic<bool> in_cockpit{false};
+std::atomic<bool> in_cockpit{false}, civic_fender_repeaters{false};
 std::atomic<bool> logged_light{false}, logged_camera{false}, logged_audio{false};
 std::atomic<bool> logged_signal{false};
 
@@ -101,12 +102,14 @@ bool cockpit() {
 }
 
 int profile_for(Address car) {
+    civic_fender_repeaters = false;
     if (api->api_version < 13 ||
         api->size < offsetof(FH2ModApi, car_info) + sizeof(api->car_info) || !api->car_info) return 2;
     FH2CarInfo info{};
     info.size = sizeof(info);
     if (api->car_info(get<int>(car + 0x118), &info) < 0) return 2;
     const std::string_view media(info.media, strnlen(info.media, sizeof(info.media)));
+    civic_fender_repeaters = _stricmp(info.media, "HON_CivicR_04") == 0;
     const auto first = media.find('_');
     const auto last = media.rfind('_');
     const auto make = media.substr(0, first);
@@ -155,11 +158,15 @@ unsigned signal_side(std::uint16_t type) {
     }
 }
 
-Address owned_asset(Address manager, Address instance) {
+Address player_renderer() {
     const auto proxy = get<Address>(player.load() + 0x4D38);
     const auto renderer = get<Address>(proxy) == base + 0x2EBEF68 ? get<Address>(proxy + 8) : proxy;
     const auto table = get<Address>(renderer);
-    if (table != base + 0x2EC1450 && table != base + 0x2EC2B70) return 0;
+    return table == base + 0x2EC1450 || table == base + 0x2EC2B70 ? renderer : 0;
+}
+
+Address owned_asset(Address manager, Address instance) {
+    const auto renderer = player_renderer();
     if (get<Address>(get<Address>(renderer + 0x10) + 0x380) != manager) return 0;
     const auto asset = get<Address>(renderer + 0x1278);
     Range instances{};
@@ -188,8 +195,67 @@ Address template_preset(Address asset, Address manager, Address beams) {
     return fallback;
 }
 
-struct OwnedBeam { Address manager; unsigned handle; unsigned preset; };
+using Position = std::array<float, 3>;
+
+struct Projection {
+    unsigned beam = missing;
+    unsigned preset = missing;
+};
+
+struct OwnedBeam {
+    Address manager;
+    unsigned handle;
+    Projection main;
+    Projection repeater;
+    Position repeater_position;
+    bool main_is_repeater;
+};
 std::array<OwnedBeam, 128> owned_beams{};
+
+Projection create_projection(Address beams, std::array<std::uint8_t, 0xC0> preset,
+                             Position colour, bool repeater) {
+    const float range = repeater ? 1.15f : 2.45f;
+    const float power = repeater ? 1.6f : 2.2f;
+    const float inner = repeater ? 22.0f : 24.0f;
+    const float outer = repeater ? 95.0f : 104.0f;
+    for (auto& channel : colour) channel *= repeater ? 0.045f : 0.16f;
+    const std::uint64_t zero = 0;
+    std::memcpy(preset.data() + 0x30, &zero, 8);
+    std::memcpy(preset.data() + 0x50, colour.data(), sizeof(colour));
+    std::memcpy(preset.data() + 0x60, &range, 4);
+    std::memcpy(preset.data() + 0x64, &power, 4);
+    std::memcpy(preset.data() + 0x68, &inner, 4);
+    std::memcpy(preset.data() + 0x6C, &outer, 4);
+    std::memcpy(preset.data() + 0x9C, &zero, 8);
+
+    unsigned index = game<unsigned (*)(Address)>(allocate_preset)(beams + 0x38);
+    if (index == missing) return {};
+    const auto allocated = record(beams + 0x38, index, 0xC0);
+    std::array<std::uint8_t, 0xB0> values{};
+    std::memcpy(values.data(), preset.data() + 0x10, values.size());
+    unsigned beam = missing;
+    if (allocated && write(allocated + 0x10, values)) {
+        game<void (*)(Address, unsigned*)>(allocate_beam)(beams, &beam);
+    }
+    if (beam == missing) {
+        game<void (*)(Address, unsigned*)>(free_preset)(beams, &index);
+        return {};
+    }
+    game<void (*)(Address, unsigned, unsigned)>(attach_preset)(beams, beam, index);
+    write(beams + 0x100, std::uint8_t{1});
+    return {beam, index};
+}
+
+void release_projection(Address beams, Projection projection, bool detached) {
+    if (projection.preset == missing) return;
+    if (!detached) game<void (*)(Address, unsigned*)>(free_beam)(beams, &projection.beam);
+    const auto preset = record(beams + 0x38, projection.preset, 0xC0);
+    unsigned users = missing;
+    if (preset && read(preset + 0x30, users) && users == 0) {
+        game<void (*)(Address, unsigned*)>(free_preset)(beams, &projection.preset);
+        write(beams + 0x100, std::uint8_t{1});
+    }
+}
 
 void add_beam(Address asset, Address instance, Address manager, unsigned handle, Address mapping) {
     const auto free = std::find_if(owned_beams.begin(), owned_beams.end(),
@@ -201,43 +267,30 @@ void add_beam(Address asset, Address instance, Address manager, unsigned handle,
     if (!beams || !glows || !read(mapping + 4, glow) ||
         !read(record(glows + 0x678, glow, 0x40) + 0xC, glow_preset)) return;
     const auto source = record(glows + 0x6B0, glow_preset & 0x7FFF, 0x120);
-    std::array<float, 3> colour{};
+    Position colour{};
     std::array<std::uint8_t, 0xC0> preset{};
     const auto pattern = template_preset(asset, manager, beams);
     if (!source || !read(source + 0x10, colour) || !pattern || !read(pattern, preset) ||
         !std::all_of(colour.begin(), colour.end(), [](float v) { return std::isfinite(v) && v >= 0 && v <= 8; })) return;
-    const auto local = get<std::array<float, 3>>(instance + 0x10);
-    const bool side = std::abs(local[2]) < 1.15f && std::abs(local[0]) > 0.6f;
-    const float range = side ? 3.2f : 5.4f;
-    const float power = side ? 2.4f : 5.0f;
-    const float inner = side ? 54.0f : 44.0f;
-    const float outer = side ? 145.0f : 120.0f;
-    const std::uint64_t zero = 0;
-    std::memcpy(preset.data() + 0x30, &zero, 8);
-    std::memcpy(preset.data() + 0x50, colour.data(), sizeof(colour));
-    std::memcpy(preset.data() + 0x60, &range, 4);
-    std::memcpy(preset.data() + 0x64, &power, 4);
-    std::memcpy(preset.data() + 0x68, &inner, 4);
-    std::memcpy(preset.data() + 0x6C, &outer, 4);
-    std::memcpy(preset.data() + 0x9C, &zero, 8);
-
-    unsigned index = game<unsigned (*)(Address)>(allocate_preset)(beams + 0x38);
-    if (index == missing) return;
-    const auto allocated = record(beams + 0x38, index, 0xC0);
-    std::array<std::uint8_t, 0xB0> values{};
-    std::memcpy(values.data(), preset.data() + 0x10, values.size());
-    unsigned beam = missing;
-    if (allocated && write(allocated + 0x10, values)) {
-        game<void (*)(Address, unsigned*)>(allocate_beam)(beams, &beam);
-    }
-    if (beam == missing) {
-        game<void (*)(Address, unsigned*)>(free_preset)(beams, &index);
+    const auto local = get<Position>(instance + 0x10);
+    const auto rotation = get<std::array<float, 4>>(instance + 0x20);
+    const float lateral = 2.0f * (rotation[0] * rotation[2] + rotation[1] * rotation[3]);
+    const bool side = std::abs(local[0]) > 0.55f &&
+                      (std::abs(local[2]) < 1.30f || lateral * std::copysign(1.0f, local[0]) > 0.8f);
+    const auto main = create_projection(beams, preset, colour, side);
+    if (main.beam == missing) return;
+    if (!write(mapping, main.beam)) {
+        release_projection(beams, main, false);
         return;
     }
-    game<void (*)(Address, unsigned, unsigned)>(attach_preset)(beams, beam, index);
-    if (!write(mapping, beam)) return;
-    *free = {manager, handle, index};
-    write(beams + 0x100, std::uint8_t{1});
+    *free = {manager, handle, main, {}, local, side};
+    // This Civic has animated fender marker meshes but no corresponding light
+    // instances. Use the mesh bounds centres and the front indicator's colour.
+    const auto type = get<std::uint16_t>(instance + 4);
+    if (civic_fender_repeaters.load() && !side && local[2] > 1.45f && (type == 20 || type == 21)) {
+        free->repeater = create_projection(beams, preset, colour, true);
+        free->repeater_position = {std::copysign(0.827f, local[0]), 0.524f, 0.904f};
+    }
     if (!logged_light.exchange(true)) api->log(mod, "Attached the first projected indicator beam.");
 }
 
@@ -260,28 +313,52 @@ void observe_light(FH2Context* ctx, void*) {
     if (mapping && read(mapping, existing) && existing == missing) add_beam(asset, instance, manager, handle, mapping);
 }
 
-void gate_combined_light(FH2Context* ctx, void*) {
+void aim_repeater(Address lamp, const Position& local, bool move_to_mesh) {
+    std::array<float, 16> world{};
+    if (!read(player_renderer() + 0x1A0, world)) return;
+    const float outward = std::copysign(0.70710678f, local[0]);
+    Position direction{}, position{};
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        direction[axis] = outward * world[axis] - 0.70710678f * world[axis + 4];
+        position[axis] = local[0] * world[axis] + local[1] * world[axis + 4] +
+                         local[2] * world[axis + 8] + world[axis + 12];
+    }
+    // Rotate the projector's forward axis (+Z) into the outward, downward ray.
+    const float w = std::sqrt(std::max(0.0f, (1.0f + direction[2]) * 0.5f));
+    const std::array<float, 4> rotation = w > 0.0001f
+        ? std::array<float, 4>{-direction[1] / (2 * w), direction[0] / (2 * w), 0.0f, w}
+        : std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f};
+    if (move_to_mesh) write(lamp + 0x14, position);
+    write(lamp + 0x20, rotation);
+}
+
+void update_projections(FH2Context* ctx, void*) {
     const auto instance = ctx->rdi;
     const auto type = get<std::uint16_t>(instance + 4);
-    if (type < 53) return;
     const auto side = signal_side(type);
     if (!side) return;
-    unsigned handle = missing, beam = missing;
+    const auto handle = get<unsigned>(instance + 0x50);
     const auto manager = ctx->r12;
-    if (!read(instance + 0x50, handle) || !read(record(manager + 0x28, handle, 24), beam)) return;
     const auto entry = std::find_if(owned_beams.begin(), owned_beams.end(), [&](const auto& owned) {
         return owned.manager == manager && owned.handle == handle;
     });
-    if (entry == owned_beams.end()) return;
+    if (entry == owned_beams.end() || (!entry->main_is_repeater && entry->repeater.beam == missing && type < 53)) return;
     const auto beams = get<Address>(manager + 8);
-    const auto lamp = record(beams, beam, 0x40);
-    if (!lamp || get<unsigned>(lamp + 0x30) != entry->preset) return;
-    // A brake or running light on this same housing keeps its normal glow.
-    // Only the extra beam follows the controller's dedicated turn pulse.
-    const auto mask = signal_mask.load();
-    const auto requested = GetTickCount64() - player_seen.load() < 200 && (mask & side);
-    const float pulse = requested ? get<float>(ctx->r14 + 0x1B70 + (side == 2 ? 20 : 21) * 4) : 0.0f;
-    write(lamp + 0x10, std::isfinite(pulse) ? std::clamp(pulse, 0.0f, 1.0f) : 0.0f);
+    const auto lamp = record(beams, entry->main.beam, 0x40);
+    if (!lamp || get<unsigned>(lamp + 0x30) != entry->main.preset) return;
+    if (type >= 53) {
+        // Only the extra beam follows the dedicated pulse on shared lamp housings.
+        const auto mask = signal_mask.load();
+        const auto requested = GetTickCount64() - player_seen.load() < 200 && (mask & side);
+        const float pulse = requested ? get<float>(ctx->r14 + 0x1B70 + (side == 2 ? 20 : 21) * 4) : 0.0f;
+        write(lamp + 0x10, std::isfinite(pulse) ? std::clamp(pulse, 0.0f, 1.0f) : 0.0f);
+    }
+    if (entry->main_is_repeater) aim_repeater(lamp, entry->repeater_position, false);
+    const auto repeater = record(beams, entry->repeater.beam, 0x40);
+    if (repeater && get<unsigned>(repeater + 0x30) == entry->repeater.preset) {
+        aim_repeater(repeater, entry->repeater_position, true);
+        write(repeater + 0x10, get<float>(lamp + 0x10));
+    }
 }
 
 void destroy_light(Address manager, unsigned* handle) {
@@ -292,15 +369,10 @@ void destroy_light(Address manager, unsigned* handle) {
     });
     reinterpret_cast<void (*)(Address, unsigned*)>(destroy_original)(manager, handle);
     if (entry == owned_beams.end()) return;
-    auto index = entry->preset;
-    *entry = {};
     const auto beams = get<Address>(manager + 8);
-    const auto preset = record(beams + 0x38, index, 0xC0);
-    unsigned users = missing;
-    if (preset && read(preset + 0x30, users) && users == 0) {
-        game<void (*)(Address, unsigned*)>(free_preset)(beams, &index);
-        write(beams + 0x100, std::uint8_t{1});
-    }
+    release_projection(beams, entry->main, true);
+    release_projection(beams, entry->repeater, false);
+    *entry = {};
 }
 
 void play_click(int selected, bool active, int level, std::vector<char>& buffer) {
@@ -421,7 +493,7 @@ DWORD WINAPI install(LPVOID) {
                             reinterpret_cast<void*>(destroy_light), &destroy_original) ||
         !api->hook_instruction(mod, "Local indicator state", game<void*>(player_site), observe_player, nullptr) ||
         !api->hook_instruction(mod, "Project native indicator bulbs", game<void*>(light_site), observe_light, nullptr) ||
-        !api->hook_instruction(mod, "Gate combined indicator beams", game<void*>(0x13B6EC7), gate_combined_light, nullptr)) return 0;
+        !api->hook_instruction(mod, "Update indicator projections", game<void*>(0x13B6EC7), update_projections, nullptr)) return 0;
     api->enable_hooks(mod, nullptr);
     if (HANDLE audio = CreateThread(nullptr, 0, audio_worker, nullptr, 0, nullptr)) CloseHandle(audio);
     api->log(mod, "BetterBlinkers is ready. Enable turn signals and hazards in Extra Options.");
