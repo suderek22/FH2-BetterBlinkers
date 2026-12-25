@@ -1,0 +1,36 @@
+#include <winver.h>
+101 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/1-on.wav"
+102 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/1-off.wav"
+103 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/2-on.wav"
+104 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/2-off.wav"
+105 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/3-on.wav"
+106 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/3-off.wav"
+107 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/4-on.wav"
+108 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/4-off.wav"
+109 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/5-on.wav"
+110 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/5-off.wav"
+111 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/6-on.wav"
+112 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/assets/6-off.wav"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "040904B0"
+        {
+            VALUE "Author", "suderek"
+            VALUE "CompanyName", "suderek"
+            VALUE "FileDescription", "FH2 BetterBlinkers"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        }
+    }
+    BLOCK "VarFileInfo"
+    {
+        VALUE "Translation", 0x0409, 1200
+    }
+}

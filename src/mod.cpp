@@ -1,0 +1,453 @@
+#include "fh2mod.h"
+
+#include <windows.h>
+#include <mmsystem.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
+#include <string_view>
+#include <vector>
+
+namespace {
+using Address = std::uintptr_t;
+constexpr unsigned missing = ~0u;
+constexpr auto player_site = 0x2A9431;
+constexpr auto light_site = 0x13B6E73;
+constexpr auto destroy_site = 0x10E3680;
+constexpr auto allocate_preset = 0x10BE480;
+constexpr auto allocate_beam = 0x10C7F20;
+constexpr auto attach_preset = 0x10F1EB0;
+constexpr auto free_preset = 0x10E3F90;
+constexpr std::array<const char*, 7> profiles{
+    "AUTO", "Toyota relay", "Classic relay", "Nissan relay", "VW cabin", "Jeep cabin", "Kia cabin"
+};
+const FH2ModApi* api;
+FH2Mod* mod;
+Address base;
+HMODULE module;
+void* destroy_original;
+wchar_t ini[MAX_PATH]{};
+std::atomic<int> volume{55}, forced_profile{0}, automatic_profile{1};
+std::atomic<Address> player{0};
+std::atomic<ULONGLONG> player_seen{0}, lamp_lit{0};
+std::atomic<unsigned> signal_mask{0};
+std::atomic<bool> in_cockpit{false};
+std::atomic<bool> logged_light{false}, logged_camera{false}, logged_audio{false};
+std::atomic<bool> logged_signal{false};
+
+template<class T>
+bool read(Address address, T& value) {
+    SIZE_T size = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                             &value, sizeof(value), &size) && size == sizeof(value);
+}
+
+template<class T>
+bool write(Address address, const T& value) {
+    SIZE_T size = 0;
+    return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(address),
+                              &value, sizeof(value), &size) && size == sizeof(value);
+}
+
+template<class T>
+T get(Address address) {
+    T value{};
+    read(address, value);
+    return value;
+}
+
+template<class Function>
+Function game(Address rva) {
+    return reinterpret_cast<Function>(base + rva);
+}
+
+template<std::size_t N>
+bool matches(Address rva, const unsigned char (&bytes)[N]) {
+    unsigned char live[N]{};
+    return read(base + rva, live) && std::memcmp(live, bytes, N) == 0;
+}
+
+struct Range {
+    Address begin, end;
+    bool valid(std::size_t stride, std::size_t limit) const {
+        return begin && end >= begin && (end - begin) % stride == 0 && (end - begin) / stride <= limit;
+    }
+    Address at(unsigned index, std::size_t stride) const {
+        return index < (end - begin) / stride ? begin + index * stride : 0;
+    }
+};
+
+Address record(Address vector, unsigned index, std::size_t stride) {
+    Range range{};
+    return read(vector, range) && range.valid(stride, 100000) ? range.at(index, stride) : 0;
+}
+
+bool cockpit() {
+    const auto manager = get<Address>(base + 0x34ABA60);
+    const auto simulation = get<Address>(manager + 0x48);
+    const auto view_manager = get<Address>(simulation + 0x98);
+    const auto view = get<Address>(get<Address>(view_manager + 0x2D0));
+    const auto method = get<Address>(get<Address>(view) + 0x38);
+    if (!view || method < base + 0x1000 || method >= base + 0x1DB4000) return false;
+    const auto director = reinterpret_cast<Address (*)(Address)>(method)(view);
+    if (get<Address>(director) != base + 0x2C6C840) return false;
+    return get<Address>(get<Address>(director + 0x208)) == base + 0x2E78120;
+}
+
+int profile_for(Address car) {
+    if (api->api_version < 13 ||
+        api->size < offsetof(FH2ModApi, car_info) + sizeof(api->car_info) || !api->car_info) return 2;
+    FH2CarInfo info{};
+    info.size = sizeof(info);
+    if (api->car_info(get<int>(car + 0x118), &info) < 0) return 2;
+    const std::string_view media(info.media, strnlen(info.media, sizeof(info.media)));
+    const auto first = media.find('_');
+    const auto last = media.rfind('_');
+    const auto make = media.substr(0, first);
+    int year = 0;
+    if (last != std::string_view::npos && last + 3 == media.size() &&
+        media[last + 1] >= '0' && media[last + 1] <= '9' && media[last + 2] >= '0' && media[last + 2] <= '9') {
+        year = 10 * (media[last + 1] - '0') + media[last + 2] - '0';
+        year += year >= 30 ? 1900 : 2000;
+    }
+    if (year && year < 1985) return 2;
+    if (make == "TOY" || make == "toy" || make == "LEX" || make == "lex") return 1;
+    if (make == "NIS" || make == "nis" || make == "INF" || make == "inf") return 3;
+    if (make == "VW" || make == "vw" || make == "AUD" || make == "aud" ||
+        make == "BMW" || make == "bmw") return 4;
+    if (make == "JEE" || make == "jee" || make == "JEP" || make == "jep") return 5;
+    if (make == "KIA" || make == "kia" || make == "HYU" || make == "hyu") return 6;
+    if (!year || year < 1998) return 2;
+    if (year < 2006) return 3;
+    return year < 2013 ? 4 : 6;
+}
+
+void observe_player(FH2Context* ctx, void*) {
+    const auto car = ctx->rbx;
+    unsigned kind = missing;
+    if (!read(car + 0x4D08, kind) || kind != 0) return;
+    if (player.exchange(car) != car) {
+        lamp_lit = 0;
+        automatic_profile = profile_for(car);
+    }
+    const auto signals = get<std::array<std::uint8_t, 3>>(car + 0x51BB);
+    signal_mask = signals[0] == 1 ? 3u : (signals[1] == 1 ? 1u : 0u) | (signals[2] == 1 ? 2u : 0u);
+    if (signal_mask.load() && !logged_signal.exchange(true)) api->log(mod, "Read the first Extra Options signal command.");
+    in_cockpit = cockpit();
+    if (in_cockpit && !logged_camera.exchange(true)) api->log(mod, "Detected the driver's cockpit camera.");
+    player_seen = GetTickCount64();
+}
+
+unsigned signal_side(std::uint16_t type) {
+    switch (type) {
+    case 20: case 41: case 43: case 45: case 54: case 57: case 59:
+    case 62: case 64: case 66: case 68: return 2;
+    case 21: case 40: case 42: case 44: case 53: case 56: case 58:
+    case 61: case 63: case 65: case 67: return 1;
+    case 22: return 3;
+    default: return 0;
+    }
+}
+
+Address owned_asset(Address manager, Address instance) {
+    const auto proxy = get<Address>(player.load() + 0x4D38);
+    const auto renderer = get<Address>(proxy) == base + 0x2EBEF68 ? get<Address>(proxy + 8) : proxy;
+    const auto table = get<Address>(renderer);
+    if (table != base + 0x2EC1450 && table != base + 0x2EC2B70) return 0;
+    if (get<Address>(get<Address>(renderer + 0x10) + 0x380) != manager) return 0;
+    const auto asset = get<Address>(renderer + 0x1278);
+    Range instances{};
+    if (!read(asset + 0x4BE0, instances) || !instances.valid(8, 512)) return 0;
+    for (auto entry = instances.begin; entry < instances.end; entry += 8)
+        if (get<Address>(entry) == instance) return asset;
+    return 0;
+}
+
+Address template_preset(Address asset, Address manager, Address beams) {
+    Range instances{};
+    if (!read(asset + 0x4BE0, instances) || !instances.valid(8, 512)) return 0;
+    Address fallback = 0;
+    for (auto entry = instances.begin; entry < instances.end; entry += 8) {
+        const auto lamp = get<Address>(entry);
+        const auto type = get<std::uint16_t>(lamp + 4);
+        if (type != 32 && type != 69 && type != 0 && type != 13) continue;
+        unsigned handle = missing, beam = missing, preset = missing;
+        if (!read(lamp + 0x50, handle) || !read(record(manager + 0x28, handle, 24), beam) ||
+            !read(record(beams, beam, 0x40) + 0x30, preset)) continue;
+        const auto address = record(beams + 0x38, preset, 0xC0);
+        if (!address) continue;
+        if (type != 13) return address;
+        fallback = address;
+    }
+    return fallback;
+}
+
+struct OwnedBeam { Address manager; unsigned handle; unsigned preset; };
+std::array<OwnedBeam, 128> owned_beams{};
+
+void add_beam(Address asset, Address instance, Address manager, unsigned handle, Address mapping) {
+    const auto free = std::find_if(owned_beams.begin(), owned_beams.end(),
+                                   [](const auto& beam) { return !beam.manager; });
+    if (free == owned_beams.end()) return;
+    const auto beams = get<Address>(manager + 8);
+    const auto glows = get<Address>(manager + 0x18);
+    unsigned glow = missing, glow_preset = missing;
+    if (!beams || !glows || !read(mapping + 4, glow) ||
+        !read(record(glows + 0x678, glow, 0x40) + 0xC, glow_preset)) return;
+    const auto source = record(glows + 0x6B0, glow_preset & 0x7FFF, 0x120);
+    std::array<float, 3> colour{};
+    std::array<std::uint8_t, 0xC0> preset{};
+    const auto pattern = template_preset(asset, manager, beams);
+    if (!source || !read(source + 0x10, colour) || !pattern || !read(pattern, preset) ||
+        !std::all_of(colour.begin(), colour.end(), [](float v) { return std::isfinite(v) && v >= 0 && v <= 8; })) return;
+    const auto local = get<std::array<float, 3>>(instance + 0x10);
+    const bool side = std::abs(local[2]) < 1.15f && std::abs(local[0]) > 0.6f;
+    const float range = side ? 3.2f : 5.4f;
+    const float power = side ? 2.4f : 5.0f;
+    const float inner = side ? 54.0f : 44.0f;
+    const float outer = side ? 145.0f : 120.0f;
+    const std::uint64_t zero = 0;
+    std::memcpy(preset.data() + 0x30, &zero, 8);
+    std::memcpy(preset.data() + 0x50, colour.data(), sizeof(colour));
+    std::memcpy(preset.data() + 0x60, &range, 4);
+    std::memcpy(preset.data() + 0x64, &power, 4);
+    std::memcpy(preset.data() + 0x68, &inner, 4);
+    std::memcpy(preset.data() + 0x6C, &outer, 4);
+    std::memcpy(preset.data() + 0x9C, &zero, 8);
+
+    unsigned index = game<unsigned (*)(Address)>(allocate_preset)(beams + 0x38);
+    if (index == missing) return;
+    const auto allocated = record(beams + 0x38, index, 0xC0);
+    std::array<std::uint8_t, 0xB0> values{};
+    std::memcpy(values.data(), preset.data() + 0x10, values.size());
+    unsigned beam = missing;
+    if (allocated && write(allocated + 0x10, values)) {
+        game<void (*)(Address, unsigned*)>(allocate_beam)(beams, &beam);
+    }
+    if (beam == missing) {
+        game<void (*)(Address, unsigned*)>(free_preset)(beams, &index);
+        return;
+    }
+    game<void (*)(Address, unsigned, unsigned)>(attach_preset)(beams, beam, index);
+    if (!write(mapping, beam)) return;
+    *free = {manager, handle, index};
+    write(beams + 0x100, std::uint8_t{1});
+    if (!logged_light.exchange(true)) api->log(mod, "Attached the first projected indicator beam.");
+}
+
+void observe_light(FH2Context* ctx, void*) {
+    const auto now = GetTickCount64();
+    const auto flags = signal_mask.load();
+    if (!flags || now - player_seen.load() > 200) return;
+    const auto instance = ctx->rdi;
+    const auto type = get<std::uint16_t>(instance + 4);
+    const auto side = signal_side(type);
+    if (!(side & flags)) return;
+    const auto manager = ctx->r12;
+    const auto asset = owned_asset(manager, instance);
+    if (!asset) return;
+    const auto pulse = get<float>(ctx->r14 + 0x1B70 + (side == 2 ? 20 : 21) * 4);
+    if ((type < 53 ? ctx->xmm[9].f[0] : pulse) > 0.1f) lamp_lit = now;
+    unsigned handle = missing, existing = missing;
+    if (!read(instance + 0x50, handle)) return;
+    const auto mapping = record(manager + 0x28, handle, 24);
+    if (mapping && read(mapping, existing) && existing == missing) add_beam(asset, instance, manager, handle, mapping);
+}
+
+void gate_combined_light(FH2Context* ctx, void*) {
+    const auto instance = ctx->rdi;
+    const auto type = get<std::uint16_t>(instance + 4);
+    if (type < 53) return;
+    const auto side = signal_side(type);
+    if (!side) return;
+    unsigned handle = missing, beam = missing;
+    const auto manager = ctx->r12;
+    if (!read(instance + 0x50, handle) || !read(record(manager + 0x28, handle, 24), beam)) return;
+    const auto entry = std::find_if(owned_beams.begin(), owned_beams.end(), [&](const auto& owned) {
+        return owned.manager == manager && owned.handle == handle;
+    });
+    if (entry == owned_beams.end()) return;
+    const auto beams = get<Address>(manager + 8);
+    const auto lamp = record(beams, beam, 0x40);
+    if (!lamp || get<unsigned>(lamp + 0x30) != entry->preset) return;
+    // A brake or running light on this same housing keeps its normal glow.
+    // Only the extra beam follows the controller's dedicated turn pulse.
+    const auto mask = signal_mask.load();
+    const auto requested = GetTickCount64() - player_seen.load() < 200 && (mask & side);
+    const float pulse = requested ? get<float>(ctx->r14 + 0x1B70 + (side == 2 ? 20 : 21) * 4) : 0.0f;
+    write(lamp + 0x10, std::isfinite(pulse) ? std::clamp(pulse, 0.0f, 1.0f) : 0.0f);
+}
+
+void destroy_light(Address manager, unsigned* handle) {
+    unsigned value = missing;
+    if (handle) read(reinterpret_cast<Address>(handle), value);
+    const auto entry = std::find_if(owned_beams.begin(), owned_beams.end(), [&](const auto& beam) {
+        return beam.manager == manager && beam.handle == value;
+    });
+    reinterpret_cast<void (*)(Address, unsigned*)>(destroy_original)(manager, handle);
+    if (entry == owned_beams.end()) return;
+    auto index = entry->preset;
+    *entry = {};
+    const auto beams = get<Address>(manager + 8);
+    const auto preset = record(beams + 0x38, index, 0xC0);
+    unsigned users = missing;
+    if (preset && read(preset + 0x30, users) && users == 0) {
+        game<void (*)(Address, unsigned*)>(free_preset)(beams, &index);
+        write(beams + 0x100, std::uint8_t{1});
+    }
+}
+
+void play_click(int selected, bool active, int level, std::vector<char>& buffer) {
+    const int id = 101 + (selected - 1) * 2 + (active ? 0 : 1);
+    const auto resource = FindResourceW(module, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10));
+    const auto loaded = resource ? LoadResource(module, resource) : nullptr;
+    const auto data = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+    const auto size = resource ? SizeofResource(module, resource) : 0;
+    // The bundled recordings have a standard 44-byte PCM WAV header.
+    if (!data || size <= 44 || std::memcmp(data + 36, "data", 4) != 0) return;
+    PlaySoundA(nullptr, nullptr, 0);
+    buffer.assign(data, data + size);
+    for (std::size_t offset = 44; offset + 1 < buffer.size(); offset += 2) {
+        std::int16_t sample = 0;
+        std::memcpy(&sample, data + offset, sizeof(sample));
+        sample = static_cast<std::int16_t>(sample * level / 100);
+        std::memcpy(buffer.data() + offset, &sample, sizeof(sample));
+    }
+    if (PlaySoundA(buffer.data(), nullptr, SND_ASYNC | SND_MEMORY | SND_NODEFAULT) &&
+        !logged_audio.exchange(true)) api->log(mod, "Played a recorded cockpit indicator click.");
+}
+
+DWORD WINAPI audio_worker(void*) {
+    bool was_lit = false, audible = false;
+    Address last_car = 0;
+    std::vector<char> buffer;
+    for (;;) {
+        const auto now = GetTickCount64();
+        const auto car = player.load();
+        const bool active = car && signal_mask.load() && now - player_seen.load() < 160;
+        const auto lit_at = lamp_lit.load();
+        const bool lit = active && lit_at && now - lit_at < 90;
+        const int level = volume.load();
+        const bool allowed = active && in_cockpit.load() && level > 0;
+        if (audible && (!allowed || last_car != car)) PlaySoundA(nullptr, nullptr, 0);
+        if (allowed && lit != was_lit && last_car == car) {
+            const int forced = forced_profile.load();
+            play_click(forced ? forced : automatic_profile.load(), lit, level, buffer);
+        }
+        last_car = car;
+        was_lit = lit;
+        audible = allowed;
+        Sleep(12);
+    }
+}
+
+void save_setting(const wchar_t* name, int value) {
+    if (!*ini) return;
+    wchar_t text[16]{};
+    swprintf(text, std::size(text), L"%d", value);
+    WritePrivateProfileStringW(L"Audio", name, text, ini);
+}
+
+void on_volume(void*, const char*, float value) {
+    const int level = std::clamp(static_cast<int>(std::lround(value)), 0, 100);
+    volume = level;
+    save_setting(L"Volume", level);
+}
+
+void on_profile(void*, const char*, int value) {
+    forced_profile = std::clamp(value, 0, 6);
+    save_setting(L"Profile", forced_profile.load());
+}
+
+void add_settings() {
+    if (api->azimuth_dir && *api->azimuth_dir) {
+        const int count = swprintf(ini, std::size(ini), L"%ls\\fh2-mods\\BetterBlinkers.ini", api->azimuth_dir);
+        if (count < 0 || count >= static_cast<int>(std::size(ini))) *ini = 0;
+    }
+    if (*ini) {
+        volume = std::min(GetPrivateProfileIntW(L"Audio", L"Volume", 55, ini), 100u);
+        forced_profile = std::min(GetPrivateProfileIntW(L"Audio", L"Profile", 0, ini), 6u);
+    }
+    if (!api->add_setting) return;
+    FH2Setting sound{};
+    sound.size = sizeof(sound);
+    sound.key = "Volume";
+    sound.label = "Cockpit indicator volume";
+    sound.description = "Adjust the sound heard inside the car.";
+    sound.kind = FH2_SETTING_SLIDER;
+    sound.min = 0;
+    sound.max = 100;
+    sound.step = 5;
+    sound.slider_value = static_cast<float>(volume.load());
+    sound.on_slide = on_volume;
+    api->add_setting(mod, &sound);
+
+    FH2Setting profile{};
+    profile.size = sizeof(profile);
+    profile.key = "Sound";
+    profile.label = "Indicator sound";
+    profile.description = "AUTO chooses a click for your car. A named profile applies to every car.";
+    profile.kind = FH2_SETTING_CHOICE;
+    profile.value = forced_profile.load();
+    profile.on_change = on_profile;
+    profile.choices = profiles.data();
+    profile.choice_count = profiles.size();
+    api->add_setting(mod, &profile);
+}
+
+DWORD WINAPI install(LPVOID) {
+    base = reinterpret_cast<Address>(api->wait_for_code(INFINITE));
+    if (!base) return 0;
+    Sleep(8000);
+    // The following instruction is a separate shared platform hook.
+    if (!matches(player_site, {0xE8,0xBA,0x55,0xCD,0x00}) ||
+        !matches(light_site, {0x49,0x8B,0x04,0x24,0x4C,0x8D,0x44,0x24}) ||
+        !matches(0x13B6EC7, {0x90,0x48,0x8B,0x4C,0x24,0x28}) ||
+        !matches(destroy_site, {0x48,0x89,0x74,0x24,0x10,0x48,0x89,0x7C}) ||
+        !matches(allocate_preset, {0x48,0x8B,0x51,0x18,0x41,0x83,0xCA,0xFF}) ||
+        !matches(allocate_beam, {0x40,0x57,0x48,0x83,0xEC,0x20,0x4C,0x8B}) ||
+        !matches(attach_preset, {0x48,0x83,0xEC,0x28,0x44,0x8B,0xCA,0x4C}) ||
+        !matches(free_preset, {0x4C,0x8B,0xD9,0x8B,0x0A,0x4C,0x8B,0xCA})) {
+        api->log(mod, "Indicator hooks were skipped because the game bytes did not match.");
+        return 0;
+    }
+    if (!api->hook_function(mod, "Release private indicator beams", game<void*>(destroy_site),
+                            reinterpret_cast<void*>(destroy_light), &destroy_original) ||
+        !api->hook_instruction(mod, "Local indicator state", game<void*>(player_site), observe_player, nullptr) ||
+        !api->hook_instruction(mod, "Project native indicator bulbs", game<void*>(light_site), observe_light, nullptr) ||
+        !api->hook_instruction(mod, "Gate combined indicator beams", game<void*>(0x13B6EC7), gate_combined_light, nullptr)) return 0;
+    api->enable_hooks(mod, nullptr);
+    if (HANDLE audio = CreateThread(nullptr, 0, audio_worker, nullptr, 0, nullptr)) CloseHandle(audio);
+    api->log(mod, "BetterBlinkers is ready. Enable turn signals and hazards in Extra Options.");
+    return 0;
+}
+} // namespace
+
+FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
+    if (!platform || platform->api_version < 10 ||
+        platform->size < offsetof(FH2ModApi, wait_for_code) + sizeof(platform->wait_for_code) ||
+        !platform->register_mod || !platform->wait_for_code || !platform->hook_instruction ||
+        !platform->hook_function || !platform->enable_hooks || !platform->log) return 0;
+    api = platform;
+    FH2ModInfo info{};
+    info.size = sizeof(info);
+    info.name = "FH2 BetterBlinkers";
+    info.version = BETTER_BLINKERS_VERSION;
+    info.platform_version = "2.9.10";
+    info.github_repo = "suderek22/FH2-BetterBlinkers";
+    info.check_updates = 1;
+    info.description = "Indicator light spill and recorded cockpit clicks. Requires Extra Options.";
+    mod = api->register_mod(&info);
+    if (!mod) return 0;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&fh2mod_init), &module)) return 0;
+    add_settings();
+    if (HANDLE thread = CreateThread(nullptr, 0, install, nullptr, 0, nullptr)) CloseHandle(thread);
+    return 0;
+}
