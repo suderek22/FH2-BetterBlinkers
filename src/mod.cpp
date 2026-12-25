@@ -19,6 +19,7 @@ using Address = std::uintptr_t;
 constexpr unsigned missing = ~0u;
 constexpr auto player_site = 0x2A9431;
 constexpr auto light_site = 0x13B6E73;
+constexpr auto light_end_site = 0x13B6F0A;
 constexpr auto destroy_site = 0x10E3680;
 constexpr auto allocate_preset = 0x10BE480;
 constexpr auto allocate_beam = 0x10C7F20;
@@ -207,7 +208,8 @@ struct OwnedBeam {
     unsigned handle;
     Projection main;
     Projection repeater;
-    Position repeater_position;
+    Position repeater_offset;
+    float outward;
     bool main_is_repeater;
 };
 std::array<OwnedBeam, 128> owned_beams{};
@@ -283,13 +285,14 @@ void add_beam(Address asset, Address instance, Address manager, unsigned handle,
         release_projection(beams, main, false);
         return;
     }
-    *free = {manager, handle, main, {}, local, side};
+    const float outward = std::copysign(1.0f, local[0]);
+    *free = {manager, handle, main, {}, {}, outward, side};
     // This Civic has animated fender marker meshes but no corresponding light
     // instances. Use the mesh bounds centres and the front indicator's colour.
     const auto type = get<std::uint16_t>(instance + 4);
     if (civic_fender_repeaters.load() && !side && local[2] > 1.45f && (type == 20 || type == 21)) {
         free->repeater = create_projection(beams, preset, colour, true);
-        free->repeater_position = {std::copysign(0.827f, local[0]), 0.524f, 0.904f};
+        free->repeater_offset = {outward * 0.827f - local[0], 0.524f - local[1], 0.904f - local[2]};
     }
     if (!logged_light.exchange(true)) api->log(mod, "Attached the first projected indicator beam.");
 }
@@ -313,23 +316,21 @@ void observe_light(FH2Context* ctx, void*) {
     if (mapping && read(mapping, existing) && existing == missing) add_beam(asset, instance, manager, handle, mapping);
 }
 
-void aim_repeater(Address lamp, const Position& local, bool move_to_mesh) {
-    std::array<float, 16> world{};
-    if (!read(player_renderer() + 0x1A0, world)) return;
-    const float outward = std::copysign(0.70710678f, local[0]);
-    Position direction{}, position{};
-    for (unsigned axis = 0; axis < 3; ++axis) {
-        direction[axis] = outward * world[axis] - 0.70710678f * world[axis + 4];
-        position[axis] = local[0] * world[axis] + local[1] * world[axis + 4] +
-                         local[2] * world[axis + 8] + world[axis + 12];
-    }
-    // Rotate the projector's forward axis (+Z) into the outward, downward ray.
-    const float w = std::sqrt(std::max(0.0f, (1.0f + direction[2]) * 0.5f));
-    const std::array<float, 4> rotation = w > 0.0001f
-        ? std::array<float, 4>{-direction[1] / (2 * w), direction[0] / (2 * w), 0.0f, w}
-        : std::array<float, 4>{1.0f, 0.0f, 0.0f, 0.0f};
-    if (move_to_mesh) write(lamp + 0x14, position);
-    write(lamp + 0x20, rotation);
+using Rotation = std::array<float, 4>;
+
+Rotation compose(const Rotation& a, const Rotation& b) {
+    return {
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]
+    };
+}
+
+Rotation repeater_rotation(const Rotation& car, float outward) {
+    // Yaw 90 degrees toward the side, then pitch the projector down 45 degrees.
+    return compose(car, {0.27059805f, outward * 0.65328148f,
+                         -outward * 0.27059805f, 0.65328148f});
 }
 
 void update_projections(FH2Context* ctx, void*) {
@@ -342,23 +343,48 @@ void update_projections(FH2Context* ctx, void*) {
     const auto entry = std::find_if(owned_beams.begin(), owned_beams.end(), [&](const auto& owned) {
         return owned.manager == manager && owned.handle == handle;
     });
-    if (entry == owned_beams.end() || (!entry->main_is_repeater && entry->repeater.beam == missing && type < 53)) return;
+    if (entry == owned_beams.end()) return;
     const auto beams = get<Address>(manager + 8);
     const auto lamp = record(beams, entry->main.beam, 0x40);
     if (!lamp || get<unsigned>(lamp + 0x30) != entry->main.preset) return;
-    if (type >= 53) {
-        // Only the extra beam follows the dedicated pulse on shared lamp housings.
-        const auto mask = signal_mask.load();
-        const auto requested = GetTickCount64() - player_seen.load() < 200 && (mask & side);
-        const float pulse = requested ? get<float>(ctx->r14 + 0x1B70 + (side == 2 ? 20 : 21) * 4) : 0.0f;
-        write(lamp + 0x10, std::isfinite(pulse) ? std::clamp(pulse, 0.0f, 1.0f) : 0.0f);
-    }
-    if (entry->main_is_repeater) aim_repeater(lamp, entry->repeater_position, false);
     const auto repeater = record(beams, entry->repeater.beam, 0x40);
-    if (repeater && get<unsigned>(repeater + 0x30) == entry->repeater.preset) {
-        aim_repeater(repeater, entry->repeater_position, true);
-        write(repeater + 0x10, get<float>(lamp + 0x10));
+    const bool has_repeater = repeater && get<unsigned>(repeater + 0x30) == entry->repeater.preset;
+
+    // Both branches of the native lamp update reach this point, including its
+    // intensity-only branch when the pulse goes dark or the light is culled.
+    const auto mask = signal_mask.load();
+    const bool requested = GetTickCount64() - player_seen.load() < 200 && (mask & side);
+    float intensity = requested ? get<float>(lamp + 0x10) : 0.0f;
+    if (type >= 53 && intensity > 0) {
+        intensity = get<float>(ctx->r14 + 0x1B70 + (side == 2 ? 20 : 21) * 4);
     }
+    intensity = std::isfinite(intensity) ? std::clamp(intensity, 0.0f, 1.0f) : 0.0f;
+    write(lamp + 0x10, intensity);
+    if (has_repeater) write(repeater + 0x10, intensity);
+    if (intensity <= 0.0f) return;
+
+    // Use the pose sampled by this render pass, including its interpolated
+    // rotation and the source lamp's freshly transformed world position.
+    Rotation car{};
+    std::copy_n(ctx->xmm[12].f, car.size(), car.begin());
+    if (entry->main_is_repeater) {
+        write(lamp + 0x20, repeater_rotation(car, entry->outward));
+    } else {
+        const auto native = get<Rotation>(lamp + 0x20);
+        const auto local = get<Position>(instance + 0x10);
+        // Keep the factory aim and add 25 degrees of yaw away from the car.
+        const float turn = std::copysign(0.21643961f, entry->outward * local[2]);
+        write(lamp + 0x20, compose(native, {0.0f, turn, 0.0f, 0.97629601f}));
+    }
+    if (!has_repeater) return;
+
+    const auto& offset = entry->repeater_offset;
+    const auto delta = compose(compose(car, {offset[0], offset[1], offset[2], 0.0f}),
+                               {-car[0], -car[1], -car[2], car[3]});
+    auto position = get<Position>(lamp + 0x14);
+    for (unsigned axis = 0; axis < 3; ++axis) position[axis] += delta[axis];
+    write(repeater + 0x14, position);
+    write(repeater + 0x20, repeater_rotation(car, entry->outward));
 }
 
 void destroy_light(Address manager, unsigned* handle) {
@@ -480,7 +506,7 @@ DWORD WINAPI install(LPVOID) {
     // The following instruction is a separate shared platform hook.
     if (!matches(player_site, {0xE8,0xBA,0x55,0xCD,0x00}) ||
         !matches(light_site, {0x49,0x8B,0x04,0x24,0x4C,0x8D,0x44,0x24}) ||
-        !matches(0x13B6EC7, {0x90,0x48,0x8B,0x4C,0x24,0x28}) ||
+        !matches(light_end_site, {0xFF,0xC5,0x49,0x83,0xC7,0x08}) ||
         !matches(destroy_site, {0x48,0x89,0x74,0x24,0x10,0x48,0x89,0x7C}) ||
         !matches(allocate_preset, {0x48,0x8B,0x51,0x18,0x41,0x83,0xCA,0xFF}) ||
         !matches(allocate_beam, {0x40,0x57,0x48,0x83,0xEC,0x20,0x4C,0x8B}) ||
@@ -493,7 +519,7 @@ DWORD WINAPI install(LPVOID) {
                             reinterpret_cast<void*>(destroy_light), &destroy_original) ||
         !api->hook_instruction(mod, "Local indicator state", game<void*>(player_site), observe_player, nullptr) ||
         !api->hook_instruction(mod, "Project native indicator bulbs", game<void*>(light_site), observe_light, nullptr) ||
-        !api->hook_instruction(mod, "Update indicator projections", game<void*>(0x13B6EC7), update_projections, nullptr)) return 0;
+        !api->hook_instruction(mod, "Update indicator projections", game<void*>(light_end_site), update_projections, nullptr)) return 0;
     api->enable_hooks(mod, nullptr);
     if (HANDLE audio = CreateThread(nullptr, 0, audio_worker, nullptr, 0, nullptr)) CloseHandle(audio);
     api->log(mod, "BetterBlinkers is ready. Enable turn signals and hazards in Extra Options.");
