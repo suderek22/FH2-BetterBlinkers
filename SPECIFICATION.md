@@ -2,7 +2,7 @@
 
 ## Current baseline
 
-The current test build is **0.1.5**. Commit `f885ac9` is the 0.1.3 runtime baseline. Azimuth logs confirmed that the DLL registered, enabled all four hooks and attached a projection. Full in-game coverage across vehicles is still open. The 2004 Civic Type-R is the known working side-repeater reference from the 0.1.2 gameplay test.
+The current release is **1.0.0**. Gameplay testing confirmed the 0.1.5 fix for the BMW Z4 and Tesla Model S before the release build. Commit `f885ac9` is the 0.1.3 runtime baseline. Azimuth logs confirmed that the DLL registered, enabled all four hooks and attached a projection. Full in-game coverage across vehicles is still open. The 2004 Civic Type-R is the known working side-repeater reference from the 0.1.2 gameplay test.
 
 BetterBlinkers adds short-range surface light from active indicators, hazards and reverse lamps. The renderer path covers the local car and vehicles rendered as remote players, Drivatars and traffic. Their lamp state must reach the local renderer. Indicator cones are angled outward and down to bring the pools closer to the bumpers. Side cones are shorter and dimmer. Reverse cones point down behind the car. Stock lamp appearance, pulse timing, and existing beam records are preserved.
 
